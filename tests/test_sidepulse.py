@@ -6423,6 +6423,142 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertEqual([device.device_id for device in updated.devices], ["/Volumes/SidePulsePro"])
         self.assertEqual(updated.display_for_device("/Volumes/SidePulseDot"), "agent")
 
+    def duplicate_device_controller(self, *, connected_roots=(), settings=None):
+        """A real controller whose settings save to nowhere, with fake discovery."""
+        from sidepulse import status_bar
+        from sidepulse.device_writer import DeviceCandidate
+
+        controller = status_bar.StatusBarController.alloc().init()
+        controller.settings = settings or self.settings_with_duplicate_devices()
+        candidates = [
+            DeviceCandidate(root=Path(root), target=Path(root) / "LEDS.LED", reason="contains LEDS.LED")
+            for root in connected_roots
+        ]
+        patches = [
+            patch("sidepulse.status_bar.discover_devices", return_value=candidates),
+            patch.object(status_bar.StatusBarController, "linked_phone_links", return_value=()),
+            patch("sidepulse.status_bar.save_settings"),
+            patch("sidepulse.status_bar.log_status_bar"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return controller
+
+    @staticmethod
+    def settings_with_duplicate_devices() -> AgentMonitorSettings:
+        # Settings saved by a build that keyed devices by serial number, then
+        # by this one, which keys them by volume path: two entries per volume.
+        return AgentMonitorSettings(
+            devices=(
+                DeviceDisplaySetting(
+                    device_id="sidepulse:SPD-000518",
+                    name="SidePulse Dot",
+                    path="/Volumes/PulseDot",
+                    led_display="battery",
+                ),
+                DeviceDisplaySetting(
+                    device_id="sidepulse:SPP-001399",
+                    name="SidePulse Pro",
+                    path="/Volumes/SidePulse",
+                    brightness=0,
+                ),
+                DeviceDisplaySetting(
+                    device_id="/Volumes/SidePulse",
+                    name="SidePulse",
+                    path="/Volumes/SidePulse",
+                ),
+                DeviceDisplaySetting(
+                    device_id="/Volumes/PulseDot",
+                    name="SidePulse Dot PulseDot",
+                    path="/Volumes/PulseDot",
+                ),
+            )
+        )
+
+    def test_status_bar_lists_each_device_volume_once(self) -> None:
+        try:
+            controller = self.duplicate_device_controller(connected_roots=("/Volumes/SidePulse",))
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        devices = controller.status_bar_devices(remember=False)
+
+        self.assertEqual(
+            [(device.device_id, device.name, device.connected) for device in devices],
+            [
+                ("/Volumes/SidePulse", "SidePulse", True),
+                # The path-keyed entry is the one this build applies settings
+                # from; it is shown under its connected name.
+                ("/Volumes/PulseDot", "SidePulse Dot", False),
+            ],
+        )
+
+    def test_status_bar_keeps_a_serial_keyed_device_when_it_is_the_only_entry(self) -> None:
+        settings = AgentMonitorSettings(
+            devices=(
+                DeviceDisplaySetting(
+                    device_id="sidepulse:SPP-001399",
+                    name="SidePulse Pro",
+                    path="/Volumes/SidePulse",
+                ),
+            )
+        )
+        try:
+            controller = self.duplicate_device_controller(settings=settings)
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        devices = controller.status_bar_devices(remember=False)
+
+        self.assertEqual(
+            [(device.device_id, device.name, device.connected) for device in devices],
+            [("sidepulse:SPP-001399", "SidePulse Pro", False)],
+        )
+
+    def test_status_bar_remembers_device_names_without_disambiguation(self) -> None:
+        # The serial-keyed Dot and the connected Dot used to be listed side by
+        # side, so the menu told them apart as "SidePulse Dot PulseDot", and
+        # that display-only name was saved as the device's name.
+        try:
+            controller = self.duplicate_device_controller(
+                connected_roots=("/Volumes/SidePulse", "/Volumes/PulseDot")
+            )
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        devices = controller.status_bar_devices()
+
+        self.assertEqual(
+            [(device.device_id, device.name) for device in devices],
+            [("/Volumes/SidePulse", "SidePulse"), ("/Volumes/PulseDot", "SidePulse Dot")],
+        )
+        saved = {device.device_id: device.name for device in controller.settings.devices}
+        self.assertEqual(saved["/Volumes/PulseDot"], "SidePulse Dot")
+
+    def test_status_bar_remove_device_forgets_its_hidden_duplicates(self) -> None:
+        try:
+            controller = self.duplicate_device_controller()
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+        from sidepulse import status_bar
+
+        with (
+            patch.object(status_bar.StatusBarController, "refresh_settings_window"),
+            patch.object(status_bar.StatusBarController, "refresh_"),
+            patch.object(status_bar.StatusBarController, "set_settings_message"),
+        ):
+            controller.remove_remembered_device("/Volumes/PulseDot")
+
+        self.assertEqual(
+            [device.device_id for device in controller.settings.devices],
+            ["sidepulse:SPP-001399", "/Volumes/SidePulse"],
+        )
+        self.assertEqual(
+            [device.device_id for device in controller.status_bar_devices(remember=False)],
+            ["/Volumes/SidePulse"],
+        )
+
     def test_disconnected_device_menu_has_remove_option(self) -> None:
         try:
             from sidepulse import status_bar
