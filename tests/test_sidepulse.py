@@ -5208,6 +5208,13 @@ class AgentMonitorTests(unittest.TestCase):
 
         with (
             patch("sidepulse.status_bar.log_status_bar"),
+            # A real controller would apply sleep prevention for a closed lid:
+            # pmset displaysleepnow sleeps (and locks) the test machine.
+            patch.object(status_bar.StatusBarController, "sync_closed_lid_awake"),
+            patch(
+                "sidepulse.status_bar.run_pmset_displaysleepnow",
+                side_effect=AssertionError("tests must not sleep the display"),
+            ),
             patch.object(
                 status_bar.StatusBarController,
                 "should_run_lid_close_animation",
@@ -5251,6 +5258,13 @@ class AgentMonitorTests(unittest.TestCase):
 
         with (
             patch("sidepulse.status_bar.log_status_bar"),
+            # A real controller would apply sleep prevention for a closed lid:
+            # pmset displaysleepnow sleeps (and locks) the test machine.
+            patch.object(status_bar.StatusBarController, "sync_closed_lid_awake"),
+            patch(
+                "sidepulse.status_bar.run_pmset_displaysleepnow",
+                side_effect=AssertionError("tests must not sleep the display"),
+            ),
             patch.object(
                 status_bar.StatusBarController,
                 "should_run_lid_close_animation",
