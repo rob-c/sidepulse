@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shlex
 import socket
 import subprocess
@@ -2402,15 +2403,29 @@ class StatusBarController(NSObject):
             ),
             None,
         )
+        # Also forget entries saved for the same volume under other ids, which
+        # the list hides behind this one, so they don't reappear in its place.
+        removed_ids = {str(device_id)}
+        if device is not None and device.remote_link is None:
+            path_key = device_path_key(str(device.root))
+            removed_ids.update(
+                saved.device_id
+                for saved in self.settings.devices
+                if saved.device_id != VIRTUAL_DEVICE_ID
+                and not saved.device_id.startswith(LINKED_PHONE_DEVICE_PREFIX)
+                and device_path_key(saved.path) == path_key
+            )
         try:
-            self.settings = self.settings.without_device(str(device_id))
+            for removed_id in sorted(removed_ids):
+                self.settings = self.settings.without_device(removed_id)
             save_settings(self.settings)
         except Exception as exc:
             self.set_settings_message(f"Could not remove device: {exc}")
             self.settings = load_settings()
             return
 
-        self.reset_led_controllers_for_device(str(device_id))
+        for removed_id in removed_ids:
+            self.reset_led_controllers_for_device(removed_id)
         self.set_settings_message(f"{device.name if device else device_id}: removed.")
         self.refresh_settings_window()
         self.refresh_(None)
@@ -3198,7 +3213,16 @@ class StatusBarController(NSObject):
                 remote_link=link,
             )
 
-        for device in self.settings.devices:
+        # The same volume can be saved under several ids (a build that keyed
+        # devices by serial, or an older path), so list each path once: a
+        # connected device wins, then the entry keyed by the path itself,
+        # which is the id this build uses for the device's settings.
+        listed_paths = {
+            device_path_key(str(entry.root))
+            for entry in entries_by_id.values()
+            if entry.remote_link is None and entry.device_id != VIRTUAL_DEVICE_ID
+        }
+        for device in sorted(self.settings.devices, key=saved_device_preference):
             if device.device_id == VIRTUAL_DEVICE_ID:
                 if (
                     SIDEPULSE_NOTCH_FEATURE_ENABLED
@@ -3219,10 +3243,20 @@ class StatusBarController(NSObject):
                 continue
             if device.device_id in entries_by_id:
                 continue
+            path_key = device_path_key(device.path)
+            if path_key in listed_paths:
+                continue
+            listed_paths.add(path_key)
             root = Path(device.path).expanduser()
             entries_by_id[device.device_id] = StatusBarDevice(
                 device_id=device.device_id,
-                name=device.name,
+                # Path-keyed entries show the name they get when connected;
+                # saved names may carry a disambiguation suffix (see below).
+                name=(
+                    device_display_name(root.name)
+                    if device.device_id == device_id_for_root(root)
+                    else device.name
+                ),
                 root=root,
                 target=target_from_device_path(root, DEFAULT_FILE_NAME),
                 connected=False,
@@ -3235,10 +3269,10 @@ class StatusBarController(NSObject):
             entries_by_id.values(),
             key=lambda item: (not item.connected, normalized_device_name(item.name), str(item.root)),
         )
-        entries = disambiguate_device_names(entries)
+        # Remember the plain names: disambiguation suffixes are display-only.
         if remember:
             self.remember_connected_devices(entries)
-        return entries
+        return disambiguate_device_names(entries)
 
     def linked_phone_links(self) -> tuple[IOSLink, ...]:
         try:
@@ -6187,6 +6221,16 @@ def hook_status_text(config: ProviderConfig) -> str:
 
 def device_id_for_root(root: Path) -> str:
     return str(root.expanduser())
+
+
+def device_path_key(path: str) -> str:
+    """Compare device paths the way the mounted volume sees them."""
+    return os.path.normpath(os.path.expanduser(str(path))).casefold()
+
+
+def saved_device_preference(device) -> tuple[int, ...]:
+    # Path-keyed entries first (see status_bar_devices); otherwise keep order.
+    return (0 if device.device_id == device_id_for_root(Path(device.path)) else 1,)
 
 
 def linked_phone_device_id(link: IOSLink) -> str:
