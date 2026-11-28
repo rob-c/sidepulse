@@ -1159,6 +1159,136 @@ class AgentMonitorTests(unittest.TestCase):
             0.0,
         )
 
+    def test_virtual_sidepulse_notch_band_pixels_match_per_column_blend(self) -> None:
+        try:
+            from sidepulse import virtual_device as vd
+        except (ImportError, SystemExit) as exc:
+            self.skipTest(str(exc))
+
+        colors = [
+            (1.0, 0.0, 0.27, 1.0),
+            (0.0, 0.0, 0.0, 0.0),
+            (1.0, 1.0, 0.0, 0.5),
+            (0.0, 1.0, 0.4, 1.0),
+            (0.0, 0.8, 1.0, 0.2),
+            (0.0, 0.0, 0.0, 0.0),
+            (0.53, 0.0, 1.0, 1.0),
+            (1.0, 0.0, 0.8, 1.0),
+        ]
+        bands = ((0.82, 0.18), (vd.LED_HOTLINE_BOOST, 0.72))
+        for width in (220.0, 197.0, 72.0):
+            led_width = width / vd.LED_COUNT
+            rows = vd.led_band_rows(colors, width, bands, skip_dark_columns=False)
+            columns = []
+            column_x = 0.0
+            while column_x < width:
+                column_width = min(vd.BLEND_COLUMN_WIDTH, width - column_x)
+                columns.append(column_x + column_width / 2.0)
+                column_x += column_width
+            for row, (boost, alpha_scale) in zip(rows, bands):
+                self.assertEqual(len(row), len(columns) * 4)
+                for column, sample_x in enumerate(columns):
+                    red, green, blue, alpha = vd.tone_mapped_led_color(
+                        *vd.blended_led_color_at_x(colors, sample_x, led_width),
+                        boost=boost,
+                        alpha_scale=alpha_scale,
+                    )
+                    if max(red, green, blue, alpha) <= 0.001:
+                        expected = (0, 0, 0, 0)
+                    else:
+                        expected = tuple(
+                            int(value * 255.0 + 0.5)
+                            for value in (red * alpha, green * alpha, blue * alpha, alpha)
+                        )
+                    self.assertEqual(tuple(row[column * 4 : column * 4 + 4]), expected)
+
+    def test_virtual_sidepulse_notch_skips_redraw_for_unchanged_frames(self) -> None:
+        try:
+            from sidepulse import virtual_device as vd
+            from AppKit import NSBitmapImageRep, NSGraphicsContext, NSWindow
+        except (ImportError, SystemExit) as exc:
+            self.skipTest(str(exc))
+
+        # needsDisplay is only tracked for views in a window; it is never shown.
+        window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((0, 0), (220, 37)), vd.NSWindowStyleMaskBorderless, vd.NSBackingStoreBuffered, False
+        )
+        view = vd.VirtualLedView.alloc().initWithFrame_(((0, 0), (220, 37)))
+        window.setContentView_(view)
+        rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, 220, 37, 8, 4, True, False, "NSDeviceRGBColorSpace", 0, 0
+        )
+
+        def draw():
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.setCurrentContext_(
+                NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
+            )
+            view.drawRect_(view.bounds())
+            NSGraphicsContext.restoreGraphicsState()
+            view.setNeedsDisplay_(False)
+
+        green = [(0.0, 1.0, 0.4, 1.0)] * vd.LED_COUNT
+        view.setFixedColors_(green)
+        draw()
+        self.assertEqual(view.drawn_colors, green)
+        self.assertFalse(view.advanceFrame())
+        self.assertIsNone(view.pending_colors)
+
+        # New content invalidates the drawn frame, so the next tick redraws.
+        view.setFixedColors_(green)
+        self.assertIsNone(view.drawn_colors)
+        self.assertTrue(view.advanceFrame())
+        draw()
+
+        # An animated program changes between ticks; the stepped frame is drawn.
+        view.setProgram_(vd.program_for_display_state(vd.LedDisplayState.WORKING))
+        if view.wasm_error is not None or view.wasm_controller is None:
+            self.skipTest(view.wasm_error or "sdled.wasm unavailable")
+        draw()
+        time.sleep(0.5)  # into the staggered pulses, past the opening fade
+        self.assertTrue(view.advanceFrame())
+        stepped = view.pending_colors
+        self.assertIsNotNone(stepped)
+        draw()
+        self.assertEqual(view.drawn_colors, stepped)
+        self.assertIsNone(view.pending_colors)
+
+    def test_virtual_sidepulse_notch_static_program_stops_redrawing(self) -> None:
+        try:
+            from sidepulse import virtual_device as vd
+            from sidepulse.led_status import LedDisplayState, program_for_display_state
+        except (ImportError, SystemExit) as exc:
+            self.skipTest(str(exc))
+
+        view = vd.VirtualLedView.alloc().initWithFrame_(((0, 0), (220, 37)))
+        view.setProgram_(program_for_display_state(LedDisplayState.DONE))
+        if view.wasm_error is not None or view.wasm_controller is None:
+            self.skipTest(view.wasm_error or "sdled.wasm unavailable")
+        time.sleep(0.4)  # past the 320 ms fade in
+        view.drawn_colors = view._colors_for_draw()
+        time.sleep(0.05)
+        self.assertFalse(view.advanceFrame())
+
+    def test_status_bar_icon_animation_keeps_cycle_at_lower_frame_rate(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        self.assertLessEqual(1.0 / status_bar.STATUS_ICON_FRAME_SECONDS, 15.0)
+        self.assertAlmostEqual(
+            status_bar.STATUS_ICON_FRAME_SECONDS * status_bar.STATUS_ICON_FRAME_COUNT,
+            1.6,
+        )
+        frames = {
+            status_bar.status_icon_frame_for_time(
+                index * status_bar.STATUS_ICON_FRAME_SECONDS + 0.001
+            )
+            for index in range(status_bar.STATUS_ICON_FRAME_COUNT * 2)
+        }
+        self.assertEqual(frames, set(range(status_bar.STATUS_ICON_FRAME_COUNT)))
+
     def test_status_bar_session_row_has_inline_options(self) -> None:
         try:
             from sidepulse import status_bar

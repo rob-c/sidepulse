@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from functools import lru_cache
 
 import objc
 from AppKit import (
@@ -18,7 +19,18 @@ from AppKit import (
     NSWindowStyleMaskBorderless,
 )
 from Foundation import NSObject, NSTimer
-from Quartz import CGContextFillRect, CGContextSetRGBFillColor
+from Quartz import (
+    CGColorSpaceCreateDeviceRGB,
+    CGContextDrawImage,
+    CGContextFillRect,
+    CGContextSetInterpolationQuality,
+    CGContextSetRGBFillColor,
+    CGDataProviderCreateWithCFData,
+    CGImageCreate,
+    kCGImageAlphaPremultipliedLast,
+    kCGInterpolationNone,
+    kCGRenderingIntentDefault,
+)
 
 from .led_status import LedDisplayState, normalize_brightness, program_for_display_state
 from .led_wasm import LedWasmUnavailableError, SdLedWasmController
@@ -224,6 +236,146 @@ def current_cg_context():
             return None
 
 
+@lru_cache(maxsize=32)
+def blend_columns(width: float) -> tuple[tuple[tuple[int, float], ...], ...]:
+    """Per BLEND_COLUMN_WIDTH column, the (LED index, weight) pairs that light it.
+
+    Precomputes blended_led_color_at_x's geometry, which depends only on the
+    view width, so each frame is a short weighted sum per column.
+    """
+    width = float(width)
+    led_width = width / LED_COUNT
+    columns = []
+    column_x = 0.0
+    while column_x < width:
+        column_width = min(BLEND_COLUMN_WIDTH, width - column_x)
+        sample_x = column_x + column_width / 2.0
+        weights = []
+        if led_width > 0.0:
+            radius = led_width * LED_BLEND_RADIUS_LEDS
+            for index in range(LED_COUNT):
+                distance = abs(sample_x - (index + 0.5) * led_width)
+                if distance <= radius:
+                    weights.append((index, 0.5 + 0.5 * math.cos(math.pi * distance / radius)))
+        columns.append(tuple(weights))
+        column_x += column_width
+    return tuple(columns)
+
+
+_DEVICE_RGB = None
+
+
+def device_rgb_color_space():
+    # CGContextSetRGBFillColor paints in DeviceRGB; the band images match it.
+    global _DEVICE_RGB
+    if _DEVICE_RGB is None:
+        _DEVICE_RGB = CGColorSpaceCreateDeviceRGB()
+    return _DEVICE_RGB
+
+
+def led_band_rows(colors, width: float, bands, *, skip_dark_columns: bool) -> list[bytes]:
+    """One premultiplied RGBA row per band, one pixel per blend column.
+
+    Each band is (boost, alpha_scale) for tone_mapped_led_color. The pixels
+    hold the same colors the per-column rect fills used to paint.
+    """
+    rows = [bytearray() for _ in bands]
+    clear = bytes(4)
+    for weights in blend_columns(width):
+        red = green = blue = alpha = 0.0
+        for index, weight in weights:
+            color = colors[index]
+            red += color[0] * weight
+            green += color[1] * weight
+            blue += color[2] * weight
+            alpha += color[3] * weight
+        # Clamp to 0..1 (comparisons beat min/max calls in this hot loop).
+        red = 0.0 if red < 0.0 else 1.0 if red > 1.0 else red
+        green = 0.0 if green < 0.0 else 1.0 if green > 1.0 else green
+        blue = 0.0 if blue < 0.0 else 1.0 if blue > 1.0 else blue
+        alpha = 0.0 if alpha < 0.0 else 1.0 if alpha > 1.0 else alpha
+        if skip_dark_columns and (
+            red <= 0.001 and green <= 0.001 and blue <= 0.001 and alpha <= 0.001
+        ):
+            for row in rows:
+                row += clear
+            continue
+        # tone_mapped_led_color, sharing the gamma curve across bands.
+        red = red ** LED_GAMMA if red > 0.0 else 0.0
+        green = green ** LED_GAMMA if green > 0.0 else 0.0
+        blue = blue ** LED_GAMMA if blue > 0.0 else 0.0
+        for row, (boost, alpha_scale) in zip(rows, bands):
+            r = red * boost
+            g = green * boost
+            b = blue * boost
+            a = alpha * alpha_scale
+            r = 1.0 if r > 1.0 else r
+            g = 1.0 if g > 1.0 else g
+            b = 1.0 if b > 1.0 else b
+            a = 1.0 if a > 1.0 else a
+            if r <= 0.001 and g <= 0.001 and b <= 0.001 and a <= 0.001:
+                row += clear
+                continue
+            row += bytes((
+                int(r * a * 255.0 + 0.5),
+                int(g * a * 255.0 + 0.5),
+                int(b * a * 255.0 + 0.5),
+                int(a * 255.0 + 0.5),
+            ))
+    return [bytes(row) for row in rows]
+
+
+def draw_led_bands(context, colors, width: float, bands, *, skip_dark_columns: bool) -> None:
+    """Paint LED bands as one stretched image each instead of a rect per column.
+
+    bands holds ((x, y), (_, height)) rects with (boost, alpha_scale). Each
+    band is a single-pixel-high image, one pixel per blend column, scaled with
+    no interpolation so every column stays a solid BLEND_COLUMN_WIDTH block.
+    """
+    rows = led_band_rows(
+        colors,
+        width,
+        [(boost, alpha_scale) for _rect, boost, alpha_scale in bands],
+        skip_dark_columns=skip_dark_columns,
+    )
+    column_count = len(rows[0]) // 4 if rows else 0
+    if column_count == 0:
+        return
+    if context is None:
+        for row, (rect, _boost, _alpha_scale) in zip(rows, bands):
+            for column in range(column_count):
+                red, green, blue, alpha = row[column * 4 : column * 4 + 4]
+                if alpha == 0:
+                    continue
+                fill_rect_with_color(
+                    (
+                        (column * BLEND_COLUMN_WIDTH, rect[0][1]),
+                        (BLEND_COLUMN_WIDTH, rect[1][1]),
+                    ),
+                    (red / alpha, green / alpha, blue / alpha, alpha / 255.0),
+                )
+        return
+    CGContextSetInterpolationQuality(context, kCGInterpolationNone)
+    drawn_width = column_count * BLEND_COLUMN_WIDTH
+    for row, (rect, _boost, _alpha_scale) in zip(rows, bands):
+        if not any(row[3::4]):
+            continue
+        image = CGImageCreate(
+            column_count,
+            1,
+            8,
+            32,
+            column_count * 4,
+            device_rgb_color_space(),
+            kCGImageAlphaPremultipliedLast,
+            CGDataProviderCreateWithCFData(row),
+            None,
+            False,
+            kCGRenderingIntentDefault,
+        )
+        CGContextDrawImage(context, ((0.0, rect[0][1]), (drawn_width, rect[1][1])), image)
+
+
 def compact_preview_program(program: str) -> str:
     """Loop one-shot programs in compact previews without changing the source."""
     source = str(program)
@@ -253,11 +405,34 @@ class VirtualLedView(NSView):
             self.wasm_error = None
             self.has_notch = True
             self.compact_preview = False
+            # Frame stepped by advanceFrame for the next drawRect_, and the
+            # frame last painted, so unchanged frames skip the redraw.
+            self.pending_colors = None
+            self.drawn_colors = None
         return self
+
+    def invalidateFrame(self):
+        """Content changed: drop any stepped frame and redraw from scratch."""
+        self.pending_colors = None
+        self.drawn_colors = None
+        self.setNeedsDisplay_(True)
+
+    def advanceFrame(self):
+        """Step the animation once; redraw only if the LEDs changed.
+
+        Animation timers call this instead of setNeedsDisplay_, so holds,
+        solid colors and finished one-shot programs cost no drawing.
+        """
+        colors = self._colors_for_draw()
+        if self.pending_colors is None and colors == self.drawn_colors:
+            return False
+        self.pending_colors = colors
+        self.setNeedsDisplay_(True)
+        return True
 
     def setHasNotch_(self, has_notch):
         self.has_notch = bool(has_notch)
-        self.setNeedsDisplay_(True)
+        self.invalidateFrame()
 
     def setCompactPreview_(self, compact_preview):
         compact_preview = bool(compact_preview)
@@ -268,7 +443,7 @@ class VirtualLedView(NSView):
             self.setProgram_(current_program)
             return
         self.compact_preview = compact_preview
-        self.setNeedsDisplay_(True)
+        self.invalidateFrame()
 
     def setState_brightness_(self, state, brightness):
         if state != self.state:
@@ -295,7 +470,7 @@ class VirtualLedView(NSView):
             source_program == self.current_program
             and rendered_program == self.rendered_program
         ):
-            self.setNeedsDisplay_(True)
+            self.invalidateFrame()
             return
         self.current_program = source_program
         self.rendered_program = rendered_program
@@ -307,14 +482,14 @@ class VirtualLedView(NSView):
                 self.wasm_error = None
             except Exception as exc:
                 self.wasm_error = str(exc)
-        self.setNeedsDisplay_(True)
+        self.invalidateFrame()
 
     def setFixedColors_(self, colors):
         """Show these (red, green, blue, alpha) LED colors until a program is set."""
         self.current_program = None
         self.rendered_program = None
         self.fixed_colors = [tuple(color) for color in colors]
-        self.setNeedsDisplay_(True)
+        self.invalidateFrame()
 
     def setBatteryPercent_brightness_(self, percent, brightness):
         self.current_program = None
@@ -332,7 +507,7 @@ class VirtualLedView(NSView):
                 rgb = (0.0, 1.0, 0.4)
             colors.append(tuple(channel * scale * amount for channel in rgb) + (amount,))
         self.fixed_colors = colors
-        self.setNeedsDisplay_(True)
+        self.invalidateFrame()
 
     def _ensure_wasm_controller(self) -> bool:
         if self.wasm_controller is not None:
@@ -368,7 +543,11 @@ class VirtualLedView(NSView):
         )
 
     def drawRect_(self, _rect):
-        colors = self._colors_for_draw()
+        colors = self.pending_colors
+        if colors is None:
+            colors = self._colors_for_draw()
+        self.pending_colors = None
+        self.drawn_colors = colors
         width = self.bounds().size.width
         height = self.bounds().size.height
 
@@ -388,45 +567,20 @@ class VirtualLedView(NSView):
 
             NSGraphicsContext.saveGraphicsState()
             pill.addClip()
-            cg_context = current_cg_context()
-            led_width = width / LED_COUNT
-            column_x = 0.0
-            while column_x < width:
-                column_width = min(BLEND_COLUMN_WIDTH, width - column_x)
-                sample_x = column_x + column_width / 2.0
-                red, green, blue, alpha = blended_led_color_at_x(
-                    colors,
-                    sample_x,
-                    led_width,
-                )
-                fill_rect_with_cg(
-                    cg_context,
-                    ((column_x, pill_y), (column_width, pill_height)),
-                    tone_mapped_led_color(
-                        red,
-                        green,
-                        blue,
-                        alpha,
-                        boost=LED_CORE_BOOST,
-                        alpha_scale=0.88,
-                    ),
-                )
-                fill_rect_with_cg(
-                    cg_context,
+            draw_led_bands(
+                current_cg_context(),
+                colors,
+                width,
+                (
+                    (((0.0, pill_y), (width, pill_height)), LED_CORE_BOOST, 0.88),
                     (
-                        (column_x, pill_y + pill_height * 0.38),
-                        (column_width, pill_height * 0.24),
+                        ((0.0, pill_y + pill_height * 0.38), (width, pill_height * 0.24)),
+                        LED_HOTLINE_BOOST,
+                        0.54,
                     ),
-                    tone_mapped_led_color(
-                        red,
-                        green,
-                        blue,
-                        alpha,
-                        boost=LED_HOTLINE_BOOST,
-                        alpha_scale=0.54,
-                    ),
-                )
-                column_x += column_width
+                ),
+                skip_dark_columns=False,
+            )
             NSGraphicsContext.restoreGraphicsState()
             return
 
@@ -444,51 +598,27 @@ class VirtualLedView(NSView):
         body.addClip()
         cg_context = current_cg_context()
 
-        led_width = width / LED_COUNT
+        # The light source is centered on its target LED and fades through
+        # the neighboring LED width on both sides, for a three-LED footprint.
+        # Bands paint in order: two glow layers above the LED band, the core
+        # band, then a hotline along its bottom edge.
         glow_height = min(LED_GLOW_HEIGHT, max(0.0, height - LED_BAND_HEIGHT))
-        column_x = 0.0
-        while column_x < width:
-            column_width = min(BLEND_COLUMN_WIDTH, width - column_x)
-            sample_x = column_x + column_width / 2.0
-            red, green, blue, alpha = blended_led_color_at_x(colors, sample_x, led_width)
-            if max(red, green, blue, alpha) <= 0.001:
-                column_x += column_width
-                continue
-
-            # The light source is centered on its target LED and fades through
-            # the neighboring LED width on both sides, for a three-LED footprint.
-            fill_rect_with_cg(
-                cg_context,
-                ((column_x, LED_BAND_HEIGHT), (column_width, glow_height * 0.45)),
-                tone_mapped_led_color(
-                    red, green, blue, alpha, boost=0.82, alpha_scale=0.18
-                ),
-            )
-            fill_rect_with_cg(
-                cg_context,
+        draw_led_bands(
+            cg_context,
+            colors,
+            width,
+            (
+                (((0.0, LED_BAND_HEIGHT), (width, glow_height * 0.45)), 0.82, 0.18),
                 (
-                    (column_x, LED_BAND_HEIGHT + glow_height * 0.45),
-                    (column_width, glow_height * 0.55),
+                    ((0.0, LED_BAND_HEIGHT + glow_height * 0.45), (width, glow_height * 0.55)),
+                    0.64,
+                    0.07,
                 ),
-                tone_mapped_led_color(
-                    red, green, blue, alpha, boost=0.64, alpha_scale=0.07
-                ),
-            )
-            fill_rect_with_cg(
-                cg_context,
-                ((column_x, 0.0), (column_width, LED_BAND_HEIGHT)),
-                tone_mapped_led_color(
-                    red, green, blue, alpha, boost=LED_CORE_BOOST, alpha_scale=0.92
-                ),
-            )
-            fill_rect_with_cg(
-                cg_context,
-                ((column_x, 0.0), (column_width, 1.15)),
-                tone_mapped_led_color(
-                    red, green, blue, alpha, boost=LED_HOTLINE_BOOST, alpha_scale=0.72
-                ),
-            )
-            column_x += column_width
+                (((0.0, 0.0), (width, LED_BAND_HEIGHT)), LED_CORE_BOOST, 0.92),
+                (((0.0, 0.0), (width, 1.15)), LED_HOTLINE_BOOST, 0.72),
+            ),
+            skip_dark_columns=True,
+        )
 
         if self.has_notch:
             fill_rect_with_cg(
@@ -604,4 +734,4 @@ class VirtualStatusDevice(NSObject):
     @objc.IBAction
     def redraw_(self, _sender):
         if self.view is not None:
-            self.view.setNeedsDisplay_(True)
+            self.view.advanceFrame()
