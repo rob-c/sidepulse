@@ -396,8 +396,11 @@ STATE_IDLE = StatusBarState("Idle", "circle", 4)
 STATE_WORKING = StatusBarState("Working", "arrow.triangle.2.circlepath", 2)
 STATE_DONE = StatusBarState("Done", "checkmark.circle", 3)
 STATE_ASK = StatusBarState("Ask", "questionmark.circle", 1)
-STATUS_ICON_FRAME_SECONDS = 1.0 / 30.0
-STATUS_ICON_FRAME_COUNT = 48
+# Every new menu bar image makes AppKit re-render and re-snapshot the status
+# item for the menu bar, about 3 ms of main-thread work per frame, so the icon
+# animates at 15 fps. The 24 frames keep the 1.6 s cycle.
+STATUS_ICON_FRAME_SECONDS = 1.0 / 15.0
+STATUS_ICON_FRAME_COUNT = 24
 STATUS_BAR_DEVICE_PRIORITY = ("sidepulsepro", "sidepulsedot", "pulsedot")
 STATUS_BAR_KEEPALIVE_VOLUME_NAMES = (
     "SidePulsePro",
@@ -585,6 +588,10 @@ def format_percent_value(value: float | int) -> str:
     if number.is_integer():
         return f"{int(number)}%"
     return f"{number:.1f}%"
+
+
+def status_icon_frame_for_time(now: float) -> int:
+    return int(now / STATUS_ICON_FRAME_SECONDS) % STATUS_ICON_FRAME_COUNT
 
 
 def schedule_status_bar_timer(interval: float, target, selector: str):
@@ -1475,7 +1482,7 @@ class StatusBarController(NSObject):
         elif not animated:
             self.stop_status_icon_animation()
 
-        frame = int(time.monotonic() / STATUS_ICON_FRAME_SECONDS) % STATUS_ICON_FRAME_COUNT
+        frame = status_icon_frame_for_time(time.monotonic())
         if visible:
             state = self.current_state
             if alerting:
@@ -1484,13 +1491,19 @@ class StatusBarController(NSObject):
                 icon = animated_status_icon(state, frame)
             else:
                 icon = image_for_symbol(state.symbol, state.label)
-            self.status_item.button().setImage_(icon)
+            # Frame images are cached, so an unchanged frame is the same image;
+            # setting it again would still re-snapshot the status item.
+            button = self.status_item.button()
+            if button.image() != icon:
+                button.setImage_(icon)
         if rows:
             dark_mode = is_dark_appearance(self.tracking_status_menu.effectiveAppearance())
             for item, status in rows:
-                item.setImage_(session_row_icon_for_status(
+                icon = session_row_icon_for_status(
                     status, frame if animated else None, dark_mode=dark_mode,
-                ))
+                )
+                if item.image() != icon:
+                    item.setImage_(icon)
 
     def build_monitor(self) -> LiveAgentMonitor:
         socket_path = default_event_socket_path()
@@ -1639,16 +1652,16 @@ class StatusBarController(NSObject):
                     f"agent_animation_preview_{mode_value}"
                 )
                 if preview is not None:
-                    preview.setNeedsDisplay_(True)
+                    preview.advanceFrame()
                 popup = self.settings_fields.get(f"agent_animation_{mode_value}")
                 if popup is not None:
                     for index in range(popup.numberOfItems()):
                         menu_view = popup.itemAtIndex_(index).view()
                         menu_preview = getattr(menu_view, "animation_preview", None)
                         if menu_preview is not None:
-                            menu_preview.setNeedsDisplay_(True)
+                            menu_preview.advanceFrame()
         if editor_visible and self.agent_animation_editor_preview is not None:
-            self.agent_animation_editor_preview.setNeedsDisplay_(True)
+            self.agent_animation_editor_preview.advanceFrame()
 
     def show_setup_window_if_needed(self) -> None:
         if should_show_setup_window(self.settings):
